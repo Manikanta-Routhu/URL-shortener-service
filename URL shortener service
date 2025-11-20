@@ -1,0 +1,262 @@
+import com.sun.net.httpserver.Headers;
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpHandler;
+import com.sun.net.httpserver.HttpServer;
+
+import java.io.IOException;
+import java.io.OutputStream;
+import java.io.InputStream;
+import java.net.InetSocketAddress;
+import java.net.URI;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+
+/**
+ * Simple URL Shortener Service in a single Java file.
+ *
+ * Features:
+ *  - /           : Home page with instructions
+ *  - /shorten    : Shorten a URL (GET or POST)
+ *  - /{code}     : Redirect to original long URL
+ *
+ * This uses an in-memory map, so data is lost when the app stops.
+ * For learning/demo purposes only.
+ */
+public class UrlShortenerService {
+
+    // Map shortCode -> longUrl
+    private static final Map<String, String> urlStore = new ConcurrentHashMap<>();
+
+    // Map shortCode -> hit count (optional statistics)
+    private static final Map<String, Integer> hitCount = new ConcurrentHashMap<>();
+
+    private static final String BASE_URL = "http://localhost:8000/";
+    private static final String ALPHABET = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    private static final int CODE_LENGTH = 7;
+
+    private static final SecureRandom random = new SecureRandom();
+
+    public static void main(String[] args) throws Exception {
+        int port = 8000;
+        HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
+
+        // Home page
+        server.createContext("/", new HomeAndRedirectHandler());
+        // Create short URL
+        server.createContext("/shorten", new ShortenHandler());
+        // (You can add more endpoints like /stats later.)
+
+        server.setExecutor(Executors.newFixedThreadPool(10)); // simple thread pool
+        System.out.println("URL Shortener Service running on " + BASE_URL);
+        server.start();
+    }
+
+    // =======================
+    //   HANDLERS
+    // =======================
+
+    /**
+     * Handles:
+     *   GET /          -> simple HTML home page
+     *   GET /{code}    -> redirects to long URL, if exists
+     */
+    static class HomeAndRedirectHandler implements HttpHandler {
+        @Override
+        public void handle(HttpExchange exchange) throws IOException {
+            String method = exchange.getRequestMethod();
+            URI uri = exchange.getRequestURI();
+            String path = uri.getPath(); // e.g. "/" or "/abc123"
+
+            if (!method.equalsIgnoreCase("GET")) {
+                sendPlainText(exchange, 405, "Method Not Allowed (use GET)");
+                return;
+            }
+
+            if ("/".equals(path)) {
+                // Home page
+                String html = "<!DOCTYPE html>" +
+                        "<html>" +
+                        "<head><title>Java URL Shortener</title></head>" +
+                        "<body>" +
+                        "<h1>Java URL Shortener Service</h1>" +
+                        "<p>Use this service to shorten URLs.</p>" +
+                        "<h3>Endpoints</h3>" +
+                        "<ul>" +
+                        "<li><b>Shorten a URL (GET):</b><br>" +
+                        "<code>" + BASE_URL + "shorten?url=https://example.com</code></li>" +
+                        "<li><b>Shorten a URL (POST):</b><br>" +
+                        "POST to <code>/shorten</code> with body <code>url=https://example.com</code>" +
+                        "</li>" +
+                        "<li><b>Redirect:</b><br>" +
+                        "<code>" + BASE_URL + "{shortCode}</code></li>" +
+                        "</ul>" +
+                        "</body></html>";
+
+                sendHtml(exchange, 200, html);
+            } else {
+                // Redirect logic: /{code}
+                String code = path.substring(1); // remove leading "/"
+                String longUrl = urlStore.get(code);
+
+                if (longUrl == null) {
+                    sendPlainText(exchange, 404, "Short URL not found");
+                    return;
+                }
+
+                // increment hit count
+                hitCount.merge(code, 1, Integer::sum);
+
+                // 302 redirect
+                Headers headers = exchange.getResponseHeaders();
+                headers.add("Location", longUrl);
+                exchange.sendResponseHeaders(302, -1); // -1 = no body
+                exchange.close();
+            }
+        }
+    }
+
+    /**
+     * Handles URL shortening:
+     *   GET /shorten?url=LONG_URL
+     *   POST /shorten with body: url=LONG_URL
+     */
+    static class ShortenHandler implements HttpHandler {
+        @Override
+        public void handle(HttpExchange exchange) throws IOException {
+            String method = exchange.getRequestMethod();
+
+            String longUrl = null;
+
+            if (method.equalsIgnoreCase("GET")) {
+                // Read URL from query parameter
+                Map<String, String> queryParams = parseQuery(exchange.getRequestURI().getRawQuery());
+                longUrl = queryParams.get("url");
+            } else if (method.equalsIgnoreCase("POST")) {
+                // Read URL from request body (x-www-form-urlencoded: url=...)
+                String body = readRequestBody(exchange);
+                Map<String, String> formParams = parseQuery(body);
+                longUrl = formParams.get("url");
+            } else {
+                sendPlainText(exchange, 405, "Method Not Allowed (use GET or POST)");
+                return;
+            }
+
+            if (longUrl == null || longUrl.trim().isEmpty()) {
+                sendPlainText(exchange, 400, "Missing 'url' parameter");
+                return;
+            }
+
+            longUrl = longUrl.trim();
+
+            // Basic validation (very simple)
+            if (!(longUrl.startsWith("http://") || longUrl.startsWith("https://"))) {
+                sendPlainText(exchange, 400, "Invalid URL (must start with http:// or https://)");
+                return;
+            }
+
+            // Generate unique short code
+            String code = generateUniqueCode();
+
+            urlStore.put(code, longUrl);
+            hitCount.put(code, 0);
+
+            String shortUrl = BASE_URL + code;
+
+            // Respond in simple JSON-like form
+            String json = "{\n" +
+                    "  \"longUrl\": \"" + escapeJson(longUrl) + "\",\n" +
+                    "  \"shortUrl\": \"" + escapeJson(shortUrl) + "\"\n" +
+                    "}";
+
+            sendJson(exchange, 200, json);
+        }
+    }
+
+    // =======================
+    //   UTIL METHODS
+    // =======================
+
+    private static String generateUniqueCode() {
+        while (true) {
+            String code = randomCode(CODE_LENGTH);
+            if (!urlStore.containsKey(code)) {
+                return code;
+            }
+        }
+    }
+
+    private static String randomCode(int length) {
+        StringBuilder sb = new StringBuilder(length);
+        int n = ALPHABET.length();
+        for (int i = 0; i < length; i++) {
+            int idx = random.nextInt(n);
+            sb.append(ALPHABET.charAt(idx));
+        }
+        return sb.toString();
+    }
+
+    private static Map<String, String> parseQuery(String query) throws IOException {
+        Map<String, String> map = new HashMap<>();
+        if (query == null || query.isEmpty()) {
+            return map;
+        }
+        String[] pairs = query.split("&");
+        for (String pair : pairs) {
+            int idx = pair.indexOf("=");
+            if (idx > 0 && idx < pair.length() - 1) {
+                String key = URLDecoder.decode(pair.substring(0, idx), StandardCharsets.UTF_8.name());
+                String value = URLDecoder.decode(pair.substring(idx + 1), StandardCharsets.UTF_8.name());
+                map.put(key, value);
+            } else if (idx == pair.length() - 1) {
+                String key = URLDecoder.decode(pair.substring(0, idx), StandardCharsets.UTF_8.name());
+                map.put(key, "");
+            }
+        }
+        return map;
+    }
+
+    private static String readRequestBody(HttpExchange exchange) throws IOException {
+        InputStream is = exchange.getRequestBody();
+        byte[] buffer = is.readAllBytes();
+        return new String(buffer, StandardCharsets.UTF_8);
+    }
+
+    private static void sendPlainText(HttpExchange exchange, int statusCode, String response) throws IOException {
+        byte[] bytes = response.getBytes(StandardCharsets.UTF_8);
+        Headers headers = exchange.getResponseHeaders();
+        headers.set("Content-Type", "text/plain; charset=utf-8");
+        exchange.sendResponseHeaders(statusCode, bytes.length);
+        try (OutputStream os = exchange.getResponseBody()) {
+            os.write(bytes);
+        }
+    }
+
+    private static void sendHtml(HttpExchange exchange, int statusCode, String html) throws IOException {
+        byte[] bytes = html.getBytes(StandardCharsets.UTF_8);
+        Headers headers = exchange.getResponseHeaders();
+        headers.set("Content-Type", "text/html; charset=utf-8");
+        exchange.sendResponseHeaders(statusCode, bytes.length);
+        try (OutputStream os = exchange.getResponseBody()) {
+            os.write(bytes);
+        }
+    }
+
+    private static void sendJson(HttpExchange exchange, int statusCode, String json) throws IOException {
+        byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+        Headers headers = exchange.getResponseHeaders();
+        headers.set("Content-Type", "application/json; charset=utf-8");
+        exchange.sendResponseHeaders(statusCode, bytes.length);
+        try (OutputStream os = exchange.getResponseBody()) {
+            os.write(bytes);
+        }
+    }
+
+    private static String escapeJson(String s) {
+        return s.replace("\\", "\\\\")
+                .replace("\"", "\\\"");
+    }
+}
